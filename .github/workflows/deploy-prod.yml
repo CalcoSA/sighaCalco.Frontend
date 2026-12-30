@@ -1,63 +1,122 @@
-name: Deploy Production
+name: Deploy PROD
 
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: sighacalco-frontend-prod
+  cancel-in-progress: false
 
 jobs:
-  deploy-prod:
+  deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GCP_PROJECT_ID: calco-sa-508817
+      GCP_ZONE: us-central1-a
+      VM_NAME: calco-administrative
+      VM_USER: calco-sa
+      DEPLOY_PATH: /opt/apps/sighacalco/prod/frontend
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Authenticate with Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/535758237367/locations/global/workloadIdentityPools/sigocalco-gh/providers/github
+          service_account: sa-calco-administrative@calco-sa-508817.iam.gserviceaccount.com
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
       - name: Configure SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_HOST_KEY: ${{ secrets.VM_HOST_KEY }}
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.GCP_VM_SSH_KEY }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -p ${{ secrets.GCP_VM_PORT }} ${{ secrets.GCP_VM_HOST }} >> ~/.ssh/known_hosts
+          chmod 700 ~/.ssh
 
-      - name: Prepare env file
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          printf '%s\n' "$VM_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Start IAP tunnel
         run: |
-          echo "${{ secrets.PROD_FRONTEND_ENV }}" > .env.prod
+          nohup gcloud compute start-iap-tunnel "$VM_NAME" 22 \
+            --project="$GCP_PROJECT_ID" \
+            --zone="$GCP_ZONE" \
+            --local-host-port=localhost:2222 \
+            > /tmp/iap-tunnel.log 2>&1 &
 
-      - name: Upload project to VM
-        run: |
-          ssh -p ${{ secrets.GCP_VM_PORT }} ${{ secrets.GCP_VM_USER }}@${{ secrets.GCP_VM_HOST }} "mkdir -p ${{ secrets.PROD_FRONTEND_DEPLOY_PATH }}"
-
-          rsync -az --delete \
-            --exclude ".git" \
-            --exclude ".github" \
-            --exclude "node_modules" \
-            --exclude "dist" \
-            --exclude ".env" \
-            --exclude ".env.local" \
-            -e "ssh -p ${{ secrets.GCP_VM_PORT }}" \
-            ./ ${{ secrets.GCP_VM_USER }}@${{ secrets.GCP_VM_HOST }}:${{ secrets.PROD_FRONTEND_DEPLOY_PATH }}/
-
-      - name: Deploy Production frontend
-        run: |
-          ssh -p ${{ secrets.GCP_VM_PORT }} ${{ secrets.GCP_VM_USER }}@${{ secrets.GCP_VM_HOST }} << 'EOF'
-            set -e
-
-            cd ${{ secrets.PROD_FRONTEND_DEPLOY_PATH }}
-
-            cp .env.prod .env
-
-            if docker compose version >/dev/null 2>&1; then
-              COMPOSE="docker compose"
-            elif command -v docker-compose >/dev/null 2>&1; then
-              COMPOSE="docker-compose"
-            else
-              echo "Docker Compose no está disponible en la VM."
-              exit 1
+          for i in $(seq 1 30); do
+            if nc -z localhost 2222; then
+              exit 0
             fi
+            sleep 2
+          done
 
-            $COMPOSE -f docker-compose.prod.yml down
-            $COMPOSE -f docker-compose.prod.yml up -d --build
+          cat /tmp/iap-tunnel.log
+          exit 1
 
-            docker image prune -f
-          EOF
+      - name: Verify SSH connection
+        run: |
+          ssh -p 2222 \
+            -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$VM_USER@localhost" \
+            "whoami && hostname && docker compose version"
+
+      - name: Synchronize frontend
+        run: |
+          rsync -az --delete \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='node_modules/' \
+            --exclude='dist/' \
+            --exclude='.env*' \
+            --exclude='gha-creds-*.json' \
+            -e "ssh -p 2222 -i ~/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            ./ \
+            "$VM_USER@localhost:$DEPLOY_PATH/"
+
+      - name: Deploy PROD frontend
+        run: |
+          ssh -p 2222 \
+            -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$VM_USER@localhost" \
+            "set -e
+             cd $DEPLOY_PATH
+             docker compose -f docker-compose.prod.yml config --quiet
+             docker compose -f docker-compose.prod.yml up -d --build --wait --wait-timeout 120
+             docker compose -f docker-compose.prod.yml ps"
+
+      - name: Verify PROD frontend
+        run: |
+          ssh -p 2222 \
+            -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$VM_USER@localhost" \
+            "curl -fsS --retry 10 --retry-delay 5 --retry-all-errors http://127.0.0.1:8205/ > /dev/null"
+
+      - name: Cleanup SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/id_ed25519
