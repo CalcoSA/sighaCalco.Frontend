@@ -18,4 +18,12 @@ export const authService = {
     const response = await authApiClient.get<ApiResponse<AuthResult>>("/authentication/auth/intranet-access", { params: { userLogin, ts, sig, }, });
     return response.data;
   },
+
+  async activity(accessToken: string): Promise<void> {
+    await authApiClient.post("/authentication/auth/activity", null, { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 5000 });
+  },
+
+  async logout(accessToken: string): Promise<void> {
+    await authApiClient.post("/authentication/auth/logout", null, { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 5000 });
+  },
 };

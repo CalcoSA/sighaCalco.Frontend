@@ -7,9 +7,9 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        VITE_AUTH_API_URL: ${VITE_AUTH_API_URL}
-        VITE_LOANS_API_URL: ${VITE_LOANS_API_URL}
-        VITE_INTEGRATION_API_URL: ${VITE_INTEGRATION_API_URL}
+        VITE_AUTH_API_URL: https://api-sigha-qa.calcoweb.co
+        VITE_LOANS_API_URL: https://api-sigha-qa.calcoweb.co
+        VITE_INTEGRATION_API_URL: https://api-sigha-qa.calcoweb.co
     ports:
-      - "127.0.0.1:8301:80"
+      - "127.0.0.1:8105:80"
     restart: unless-stopped
